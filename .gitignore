@@ -1,0 +1,19 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+
+# Skill working artifacts (generated handoffs / outputs)
+context.json
+en.xliff
+*.sdlxliff
+suggestions.json
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
