@@ -39,6 +39,8 @@ python scripts/inject_comments.py en.json.sdlxliff context.json -o en.json.comme
 
 A valid Trados `.sdlxliff` embeds proprietary structures that cannot be hand-built, so this tool injects into Trados's own output rather than fabricating the file.
 
+Matching is by source text. `inject_comments.py` reports any segments it could **not** match (commonly because Trados split one JSON string into several segments, or a `{placeholder}` became an inline tag) and lists context entries that landed on no segment. By default it also writes a short placeholder note onto each unmatched segment so the translator is warned rather than left guessing; pass `--no-mark-unmatched` to leave those segments blank.
+
 ### Other CAT tools (one step)
 
 ```bash

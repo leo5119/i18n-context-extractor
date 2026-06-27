@@ -82,11 +82,44 @@ def iso_now():
     return datetime.now(timezone.utc).astimezone().isoformat()
 
 
-def inject(sdlxliff_text, ctx_map, user="i18n-context-extractor"):
-    """Inject comments. Returns (new_text, matched_count, total_segments)."""
+# Note attached to a source segment whose text matched nothing in the context
+# map, so the translator is warned rather than left guessing why a neighbouring
+# segment has context and this one does not. Common causes: Trados split one
+# JSON string into several segments (sentence segmentation), or a {placeholder}
+# became an inline tag so the literal source text no longer matches.
+UNMATCHED_NOTE = ("⚠ No source-code context was auto-matched for this "
+                  "string (it may have been split by segmentation or contains "
+                  "an inline tag/placeholder). Translate using the on-screen UI "
+                  "and surrounding meaning.")
+
+
+def inject(sdlxliff_text, ctx_map, user="i18n-context-extractor",
+           mark_unmatched=True):
+    """Inject comments into a Trados sdlxliff.
+
+    Returns (new_text, matched, total, unmatched_texts, unused_ctx):
+      matched         — segments that got a real code-context comment
+      total           — total source segments seen
+      unmatched_texts — source texts with no context match (in file order)
+      unused_ctx      — context.json entries that matched no segment
+    """
 
     cmt_defs = []          # cmt-def XML fragments
     matched = 0
+    matched_texts = set()
+    unmatched_texts = []
+
+    def add_comment(inner, open_tag, close_tag, description, severity):
+        """Wrap a segment's source in an x-sdl-comment mrk carrying description."""
+        cid = str(uuid.uuid4())
+        desc = escape(description)
+        cmt_defs.append(
+            f'<cmt-def id="{cid}"><Comments>'
+            f'<Comment severity="{severity}" user="{escape(user)}" '
+            f'date="{iso_now()}" version="1.0">{desc}</Comment>'
+            f'</Comments></cmt-def>')
+        wrapped = f'<mrk mtype="x-sdl-comment" sdl:cid="{cid}">{inner}</mrk>'
+        return f"{open_tag}{wrapped}{close_tag}"
 
     # We attach comments to <mrk mtype="seg" ...>SOURCE</mrk> inside <seg-source>.
     # Find each seg-source ... /seg-source and process its segment marks.
@@ -105,18 +138,18 @@ def inject(sdlxliff_text, ctx_map, user="i18n-context-extractor"):
             text = (inner.replace("&amp;", "&").replace("&lt;", "<")
                          .replace("&gt;", ">").replace("&quot;", '"')
                          .replace("&apos;", "'")).strip()
+            if not text:
+                return mm.group(0)          # empty/structural segment — skip
             if text in ctx_map:
-                cid = str(uuid.uuid4())
-                desc = escape(ctx_map[text])
-                cmt_defs.append(
-                    f'<cmt-def id="{cid}"><Comments>'
-                    f'<Comment severity="Low" user="{escape(user)}" '
-                    f'date="{iso_now()}" version="1.0">{desc}</Comment>'
-                    f'</Comments></cmt-def>')
                 matched += 1
-                wrapped = (f'<mrk mtype="x-sdl-comment" sdl:cid="{cid}">'
-                           f'{inner}</mrk>')
-                return f"{open_tag}{wrapped}{close_tag}"
+                matched_texts.add(text)
+                return add_comment(inner, open_tag, close_tag,
+                                   ctx_map[text], "Low")
+            # No context for this segment.
+            unmatched_texts.append(text)
+            if mark_unmatched:
+                return add_comment(inner, open_tag, close_tag,
+                                   UNMATCHED_NOTE, "Medium")
             return mm.group(0)
 
         new_body = seg_mrk_pat.sub(wrap, body)
@@ -124,9 +157,10 @@ def inject(sdlxliff_text, ctx_map, user="i18n-context-extractor"):
 
     new_text = seg_source_pat.sub(process_seg_source, sdlxliff_text)
     total = len(seg_source_pat.findall(sdlxliff_text))
+    unused_ctx = [t for t in ctx_map if t not in matched_texts]
 
     if not cmt_defs:
-        return new_text, 0, total
+        return new_text, 0, total, unmatched_texts, unused_ctx
 
     # Insert <cmt-defs> as the FIRST child of <doc-info>.
     cmt_block = "<cmt-defs>" + "".join(cmt_defs) + "</cmt-defs>"
@@ -145,7 +179,7 @@ def inject(sdlxliff_text, ctx_map, user="i18n-context-extractor"):
         insert_at = xliff_open.end()
         new_text = new_text[:insert_at] + di + new_text[insert_at:]
 
-    return new_text, matched, total
+    return new_text, matched, total, unmatched_texts, unused_ctx
 
 
 def main():
@@ -155,6 +189,11 @@ def main():
     ap.add_argument("context", help="context.json from extract_context.py (--tool internal)")
     ap.add_argument("-o", "--output", required=True)
     ap.add_argument("--user", default="i18n-context-extractor")
+    ap.add_argument(
+        "--mark-unmatched", action=argparse.BooleanOptionalAction, default=True,
+        help="Also add a placeholder note to segments with no matched context "
+             "so the translator is warned (default: on; use --no-mark-unmatched "
+             "to leave them blank).")
     args = ap.parse_args()
 
     raw = open(args.sdlxliff, "rb").read()
@@ -165,15 +204,37 @@ def main():
     if not ctx:
         sys.exit("ERROR: context file has no usable {source: description} pairs.")
 
-    new_text, matched, total = inject(text, ctx, user=args.user)
+    new_text, matched, total, unmatched, unused = inject(
+        text, ctx, user=args.user, mark_unmatched=args.mark_unmatched)
 
     out_bytes = (b"\xef\xbb\xbf" if bom else b"") + new_text.encode("utf-8")
     with open(args.output, "wb") as f:
         f.write(out_bytes)
 
+    def preview(s, n=70):
+        s = " ".join(s.split())
+        return s if len(s) <= n else s[:n - 1] + "…"
+
     print(f"Wrote {args.output}")
     print(f"  Segments in file : {total}")
     print(f"  Comments injected: {matched}")
+
+    # A1 — list the segments that matched no context, for the developer.
+    if unmatched:
+        tail = (" (a placeholder note was added to each)"
+                if args.mark_unmatched else " (left blank)")
+        print(f"  Unmatched segments: {len(unmatched)}{tail}")
+        for t in unmatched:
+            print(f"      - {preview(t)}")
+
+    # Context entries that never landed on a segment — usually segmentation /
+    # inline-tag mismatches, or strings Trados did not expose as segments.
+    if unused:
+        print(f"  Context unused    : {len(unused)} "
+              f"(in context.json but matched no segment)")
+        for t in unused:
+            print(f"      · {preview(t)}")
+
     if matched == 0:
         print("  WARNING: no source texts matched the context map. Check that the "
               "context.json 'en' values exactly match the source segments.")
